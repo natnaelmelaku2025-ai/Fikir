@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Bingo Game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+
+<style>
+body {
+  background:#0f172a;
+  color:#fff;
+  font-family:Arial;
+  margin:0;
+  text-align:center;
+}
+h2 { margin-top:10px; }
+.panel {
+  background:#1e293b;
+  margin:10px;
+  padding:10px;
+  border-radius:10px;
+}
+button {
+  background:#22c55e;
+  border:none;
+  padding:10px 18px;
+  border-radius:10px;
+  font-size:15px;
+  margin:5px;
+}
+button:disabled {
+  background:#555;
+}
+input {
+  padding:8px;
+  border-radius:8px;
+  border:none;
+  width:70%;
+}
+.card-grid {
+  display:grid;
+  grid-template-columns:repeat(5,1fr);
+  gap:8px;
+  margin:15px;
+}
+.card {
+  background:#1e293b;
+  padding:15px;
+  border-radius:10px;
+  cursor:pointer;
+}
+.card.selected {
+  background:#22c55e;
+  color:#000;
+}
+.card.reserved {
+  background:#475569;
+  cursor:not-allowed;
+}
+.marked {
+  background:#facc15 !important;
+  color:#000;
+}
+</style>
+</head>
+
+<body>
+
+<h2>🎱 Bingo</h2>
+
+<div id="balance">Balance: -- Birr</div>
+
+<div class="panel">
+  <button onclick="showDeposit()">➕ Deposit</button>
+  <button onclick="showWithdraw()">➖ Withdraw</button>
+</div>
+
+<div id="depositBox" class="panel" style="display:none;">
+  <h4>Deposit Request</h4>
+  <input id="depAmount" type="number" placeholder="Amount (Birr)" />
+  <br><br>
+  <button onclick="requestDeposit()">Submit</button>
+</div>
+
+<div id="withdrawBox" class="panel" style="display:none;">
+  <h4>Withdraw Request</h4>
+  <input id="wdAmount" type="number" placeholder="Amount (Birr)" />
+  <br><br>
+  <input id="wdPhone" placeholder="Telebirr Phone" />
+  <br><br>
+  <button onclick="requestWithdraw()">Submit</button>
+</div>
+
+<div class="panel">
+  <div id="timer">⏱ Waiting for round...</div>
+  <div id="drawnNumbers">🎱 Drawn: --</div>
+</div>
+
+<h3>Select Card</h3>
+<div class="card-grid" id="cards"></div>
+
+<button id="joinBtn" onclick="joinGame()">Join Game (10 Birr)</button>
+<br>
+<button onclick="claimBingo()">🏆 BINGO</button>
+
+<h3 id="status"></h3>
+
+<script>
+/* =====================
+   CONFIG
+===================== */
+const BACKEND = "https://YOUR-VERCEL-PROJECT.vercel.app";
+
+/* =====================
+   TELEGRAM
+===================== */
+const tg = window.Telegram.WebApp;
+tg.expand();
+const uid = tg.initDataUnsafe?.user?.id || "guest_" + Math.random();
+
+/* =====================
+   FIREBASE
+===================== */
+firebase.initializeApp({
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  databaseURL: "https://YOUR_PROJECT.firebaseio.com",
+  projectId: "YOUR_PROJECT"
+});
+const db = firebase.database();
+
+/* =====================
+   USER
+===================== */
+const userRef = db.ref("users/" + uid);
+userRef.once("value", s => {
+  if (!s.exists()) userRef.set({ balance: 0 });
+});
+userRef.child("balance").on("value", s => {
+  document.getElementById("balance").innerText =
+    "Balance: " + (s.val() || 0) + " Birr";
+});
+
+/* =====================
+   CARDS (RESERVATION)
+===================== */
+let selectedCard = null;
+let markedNumbers = [];
+
+const cardsDiv = document.getElementById("cards");
+
+function renderCards(reserved = {}) {
+  cardsDiv.innerHTML = "";
+  for (let i = 1; i <= 25; i++) {
+    const d = document.createElement("div");
+    d.className = "card";
+    d.innerText = i;
+
+    if (reserved[i] && reserved[i] !== uid) {
+      d.classList.add("reserved");
+    } else {
+      d.onclick = () => {
+        if (!selectedCard) {
+          selectedCard = i;
+          d.classList.add("selected");
+        } else if (selectedCard === i) {
+          toggleMark(d, i);
+        }
+      };
+    }
+    cardsDiv.appendChild(d);
+  }
+}
+
+function toggleMark(el, num) {
+  if (markedNumbers.includes(num)) {
+    markedNumbers = markedNumbers.filter(n => n !== num);
+    el.classList.remove("marked");
+  } else {
+    markedNumbers.push(num);
+    el.classList.add("marked");
+  }
+}
+
+db.ref("cardReservations").on("value", s => {
+  renderCards(s.val() || {});
+});
+
+/* =====================
+   JOIN GAME
+===================== */
+function joinGame() {
+  if (!selectedCard) return alert("Select a card");
+  db.ref("cardReservations/" + selectedCard).transaction(v => {
+    if (v) return;
+    return uid;
+  });
+  status.innerText = "⏳ Waiting for round...";
+  joinBtn.disabled = true;
+}
+
+/* =====================
+   ROUND SYNC
+===================== */
+async function syncRound() {
+  const r = await fetch(`${BACKEND}/api/round`);
+  const data = await r.json();
+
+  if (data.status === "ended") {
+    timer.innerText = "🔄 New round starting...";
+    drawnNumbers.innerText = "🎱 Drawn: --";
+    markedNumbers = [];
+    selectedCard = null;
+    joinBtn.disabled = false;
+    return;
+  }
+
+  drawnNumbers.innerText = "🎱 Drawn: " + data.drawn.join(", ");
+  timer.innerText = "⏱ Time left: " + Math.floor(data.remaining / 1000) + "s";
+}
+
+setInterval(syncRound, 3000);
+
+/* =====================
+   BINGO CLAIM
+===================== */
+async function claimBingo() {
+  if (!selectedCard) return alert("No card selected");
+  if (markedNumbers.length === 0) return alert("Mark numbers first");
+
+  const r = await fetch(`${BACKEND}/api/bingo`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      uid,
+      card: selectedCard,
+      marked: markedNumbers
+    })
+  });
+
+  const d = await r.json();
+  alert(d.win ? "🎉 YOU WON!" : d.error || d.msg);
+}
+
+/* =====================
+   WALLET
+===================== */
+function showDeposit(){
+  depositBox.style.display="block";
+  withdrawBox.style.display="none";
+}
+function showWithdraw(){
+  withdrawBox.style.display="block";
+  depositBox.style.display="none";
+}
+
+function requestDeposit(){
+  const amount = Number(depAmount.value);
+  if(amount<=0) return;
+  db.ref("depositRequests").push({
+    uid, amount, status:"pending", time:Date.now()
+  });
+  alert("Deposit request sent");
+  depAmount.value="";
+}
+
+function requestWithdraw(){
+  const amount = Number(wdAmount.value);
+  const phone = wdPhone.value;
+  if(amount<=0 || !phone) return;
+  db.ref("withdrawRequests").push({
+    uid, amount, phone, status:"pending", time:Date.now()
+  });
+  alert("Withdraw request sent");
+  wdAmount.value="";
+  wdPhone.value="";
+}
+</script>
+
+</body>
+</html>
